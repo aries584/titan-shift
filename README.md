@@ -1,3 +1,47 @@
+# Titan Shift — Eren Enhanced
+
+Unofficial, single-player source fork by aries584, based on [vantastepping's Titan Shift 1.1.4](https://github.com/vantastepping/titan-shift).
+This branch combines four experiments. The original author's [Nexus page](https://www.nexusmods.com/attackontitan3/mods/24) hosts the official downloads. This fork does not distribute a compiled plugin or a recording.
+
+| Feature branch | Changes in the combined build |
+| --- | --- |
+| [Thunder](https://github.com/aries584/titan-shift/tree/eren/thunder) | Plays an optional local WAV when the Scout bites their hand or starts a transformation without a bite. |
+| [Berserk](https://github.com/aries584/titan-shift/tree/eren/berserk) | Requests the native appearance seen in Soldier's Dance for player Eren. |
+| [Eyes](https://github.com/aries584/titan-shift/tree/eren/eyes) | Roaring gives Eren green eyes for 55 seconds followed by a five-second fade. A new roar restarts the timer. Berserk cyan takes priority. |
+| [Combat](https://github.com/aries584/titan-shift/tree/eren/combat) | Eren takes full damage. From full health, small regular Titans take one attack, large ones usually three, and shifters or elites usually ten. |
+
+Each feature branch starts from upstream 9a3a287. Choose eren-enhanced for all features together. The branches are independent review candidates. The combined branch already includes their changes.
+
+## Building the combined branch
+
+On Windows x64 with MSYS2 CLANG64, clang++ and windres, run `./build-asi.ps1` from PowerShell. The script expects MSYS2 under `C:\msys64`. Back up your original Mod Loader installation of Titan Shift 1.1.4 before replacing `plugins/TitanShift.asi` with your local build. Keep the original INI and pace.bin. Avoid duplicate plugin copies.
+
+To enable custom audio, provide your own licensed `TitanShift/Thunder.wav` beside TitanShift.ini. Use 16-bit PCM with a standard 44-byte WAV header under 8 MB. Set PlainTransform=0. Windows controls sound playback separately from the game's SFX slider.
+
+Optional defaults for the existing [TitanShift] section
+
+```ini
+ThunderSound=1
+ThunderVolume=18
+BerserkCracks=1
+BerserkEyes=1
+Health=1
+ErenLargeHits=3
+ErenBossHits=10
+ErenRegen=0.25
+ErenContactPercent=8
+```
+
+The regeneration setting is percent of full health per second after six seconds without a hit. The contact setting applies when a hit registers without visible HP loss after 180 ms. This fallback has a 1.2-second cooldown. Combat tuning is experimental and can interact with scripted encounters.
+
+## Review notes
+
+The eye glow is an experimental screen overlay. It can show through hair or geometry and differs from the upstream preference for in-world effects. The model reader skips missing or unreadable data. The native skin depends on the game build and available resources.
+
+The combined source compiled with Clang on Windows. Local tests covered simulated combat, eye timing and pose read failures. The individual branches compiled using the same toolchain with a local Clang intrinsic declaration. These new commits have not been playtested or verified with Visual Studio. Earlier combined builds were tried in single-player. The changes were developed with OpenAI Codex under player direction. The original MIT notice and upstream documentation follow.
+
+---
+
 # Titan Shift: play as the shifters
 
 A mod for A.O.T. 3 / Attack on Titan 3 that lets you transform into the Titan shifters, with their own moves,

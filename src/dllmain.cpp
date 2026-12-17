@@ -12,6 +12,10 @@
 // spawn is requested. Nothing on disk except the log; the save is never touched.
 #include <windows.h>
 #include <intrin.h>
+#pragma comment(lib, "winmm.lib")
+#if defined(__clang__) && defined(__MINGW32__)
+extern "C" unsigned char _InterlockedCompareExchange128(volatile long long*,long long,long long,long long*) noexcept;
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -338,18 +342,22 @@ static void FeetFlush() {
 // Titan health (NOTES 61). The driven Titan's own gauge (ctl+0x360: entries of 0x2c bytes at +0x1cc0, current at +0, maximum at +4, kind byte at +0x28; kind 0 = health) really falls when Titans hit him. It used to be
 // filled up every frame. Now what the game took off is divided by g_hpArmor, he heals slowly when nobody has hit him for 6 s, and at 3 % the form gives out: g_hpRevertReq makes the worker change him back
 // (the body falls and lies there, corpse.inc), so the game never gets to kill him. Game thread, every update of the driven Titan; false: no gauge found, the old refill applies.
+#include "balance.inc"
 static bool HealthTick(uint8_t* ch, uint8_t* ctl) {
     uint8_t* g = *(uint8_t**)(ctl + 0x360); if (!g || !(*(uint32_t*)(ctl + 0x1f4) & 0x800)) return false;
     float* cur = nullptr; float* mx = nullptr; for (int i = 0; i < 10; i++) if (*(g + 0x1ce8 + i * 0x2c) == 0) { cur = (float*)(g + 0x1cc0 + i * 0x2c); mx = (float*)(g + 0x1cc4 + i * 0x2c); break; }
     if (!cur || !(*mx > 1.f)) return false;
     const DWORD now = GetTickCount(); const float full = *mx;
-    if (ch != g_hpFor) { g_hpFor = ch; g_hpPrev = *cur = full; g_hpTickAt = now; g_hpHitAt = 0; g_hpFrac = 1.f; g_hpRevertReq = 0; g_hpSpent = false; Log("hp: the Titan starts with %.0f (the game's own gauge), toughness %.1f, healing %.1f %% a second", full, g_hpArmor, g_hpRegen * 100.f); }
+    const bool attackTitan=ch==g_tfEren && *(uint16_t*)(ch+0x44)==741;
+    const float armor=attackTitan?1.f:g_hpArmor*BerserkTough(), regen=attackTitan?g_erenRegen:g_hpRegen;
+    if (ch != g_hpFor) { g_contactDamage={}; g_hpFor = ch; g_hpPrev = *cur = full; g_hpTickAt = now; g_hpHitAt = 0; g_hpFrac = 1.f; g_hpRevertReq = 0; g_hpSpent = false; Log("hp: the Titan starts with %.0f (the game's own gauge), toughness %.1f, healing %.1f %% a second", full, armor, regen * 100.f); }
     float v = *cur; const float dt = (std::min)(0.25f, (now - g_hpTickAt) * 0.001f); g_hpTickAt = now;
+    if(attackTitan) v-=g_contactDamage.missing(now,v<g_hpPrev-.01f,full);
     if (v < g_hpPrev - 0.01f) {
-        const float d = g_hpPrev - v, eff = d / (std::max)(0.1f, g_hpArmor * BerserkTough()); v = g_hpPrev - eff; g_hpHitAt = now | 1u; g_hpLogSum += d;
-        if (now - g_hpLogAt > 400) { Log("hp: the game took %.0f off, counted %.0f: %.0f of %.0f left", g_hpLogSum, g_hpLogSum / (std::max)(0.1f, g_hpArmor), v, full); g_hpLogAt = now; g_hpLogSum = 0.f; }
+        const float d = g_hpPrev - v, eff = d / (std::max)(0.1f, armor); v = g_hpPrev - eff; g_hpHitAt = now; g_hpLogSum += d;
+        if (now - g_hpLogAt > 400) { Log("hp: the game took %.0f off, counted %.0f: %.0f of %.0f left", g_hpLogSum, g_hpLogSum / (std::max)(0.1f, armor), v, full); g_hpLogAt = now; g_hpLogSum = 0.f; }
     }
-    else if (g_hpRegen > 0.f && now - g_hpHitAt > 6000 && v < full) v = (std::min)(full, v + full * g_hpRegen * dt);
+    else if (regen > 0.f && now - g_hpHitAt > 6000 && v < full) v = (std::min)(full, v + full * regen * dt);
     if (v <= full * 0.03f) { v = full * 0.03f; if (!g_hpSpent) { g_hpSpent = true; g_hpRevertReq = 1; Log("hp: the Titan has no strength left, the form gives out"); } }
     *cur = v; g_hpPrev = v; g_hpFrac = v / full; return true;
 }
@@ -673,6 +681,9 @@ static void HudTick(uint8_t* titan) {                     // game thread, once p
 #include "scene.inc"
 #include "queue.inc"
 #include "pose.inc"
+#include "thunder.inc"
+static ID3D12CommandQueue* PresentQueue(IDXGISwapChain* sc);
+#include "eyes.inc"
 static void* CameraGetHook(void* self, int index, float* out) {
     void* result = g_cameraGet(self, index, out); ArmAt(2);
     if (index == 0 && out && *(void**)((uint8_t*)self + 0xd0)) {
@@ -684,7 +695,7 @@ static void* CameraGetHook(void* self, int index, float* out) {
         if (g_follow) FollowView(out);
         if (g_scene) SceneView(game, out);
         HudTick((uint8_t*)g_follow);
-        if (g_anchorChar) Project(out);
+        if (g_anchorChar) Project(out); EmberCapture(out);
         if (dump && g_follow) DumpCamera("follow", out);
     }
     return result;
@@ -1178,6 +1189,7 @@ static bool BattleMode(int m) {
 static volatile LONG g_transformed = 0; static volatile LONG g_sceneCut = 0; extern volatile LONG g_presentCalls; static void BlurTick(); static void ScTick(); static void SceneTick();
 #include "eff.inc"
 #include "snd.inc"
+#include "eren_variant.inc"
 #include "blood.inc"
 // ---- mission loader (development): the game's own "start mission N", FUN_14335be40. It writes the request headquarters reads (type 5, the mission's area from the mission table),
 // so it must run on the game thread. Script op "mission <n>"; the table is DB+0xA40+[exe+0x3F23A8C]*8, 1000 records of 0x2E bytes, +0x1C = area (0x5F or more = no mission there).
@@ -1204,7 +1216,7 @@ static void PoolTickHook(void* pool) {
         const bool scene = mode >= 0 && (mode <= 3 || mode == 5 || mode == 27 || mode == 28 || (mode == 12 && play >= 0 && BattleMode(play)));      // loading, the screen before a mission, back at headquarters
         if (scene && g_transformed) InterlockedExchange(&g_sceneCut, 2); play = mode; } }
     if (!battle) { g_poolTickOrig(pool); return; }          // headquarters and menus: nothing is loaded or created there
-    InterlockedIncrement(&g_poolTicks); g_gameTid = GetCurrentThreadId(); if (kDevTools && g_hangTest) { const LONG ms = InterlockedExchange(&g_hangTest, 0); Log("test: holding the game's step for %ld ms", ms); Sleep((DWORD)ms); } g_beatAt = GetTickCount(); g_noteStep = 1; EffTick(); g_noteStep = 2; SndTick(); g_noteStep = 3; BlurTick(); g_noteStep = 4; ScTick(); g_noteStep = 5; SceneTick(); g_noteStep = 0;
+    InterlockedIncrement(&g_poolTicks); g_gameTid = GetCurrentThreadId(); if (kDevTools && g_hangTest) { const LONG ms = InterlockedExchange(&g_hangTest, 0); Log("test: holding the game's step for %ld ms", ms); Sleep((DWORD)ms); } g_beatAt = GetTickCount(); g_noteStep = 1; EffTick(); g_noteStep = 2; SndTick(); ErenVariantTick(); g_noteStep = 3; BlurTick(); g_noteStep = 4; ScTick(); g_noteStep = 5; SceneTick(); g_noteStep = 0;
     if (g_natState == 1 && InterlockedCompareExchange(&g_natState, 3, 1) == 1) { g_noteStep = 6; DoNativeLoad(); g_noteStep = 0; InterlockedExchange(&g_natState, 2); }
     if (g_apState == 1 && InterlockedCompareExchange(&g_apState, 3, 1) == 1) {
         g_noteStep = 7; DoAsyncPreload(); g_noteStep = 0;
@@ -2598,7 +2610,12 @@ static void WpnSync(uint8_t* ctl, int type, bool busy) {     // every frame: wha
 static float FormH(); static uint8_t* volatile g_aimTgt = nullptr; static volatile LONG g_poiseT = 0;      // the Titan a blow is meant for; until when hits do not stagger the form
 static void PoiseTick(int type) {                            // a real hit staggers him once, then he stands firm for a while; nothing interrupts a blow or a jump; the Armored and the Colossal Titan never flinch
     static LONG seen = 0; if (!g_hit) return; const LONG n = g_hit->n; if (n - seen > 32 || n < seen) seen = n; const LONG now = (LONG)GetTickCount();
-    for (; seen < n; seen++) { const auto& r = g_hit->ring[seen & 31]; if (r.victim == (uint64_t)g_hit->form && !r.dropped && r.attacker) g_poiseT = now + 6500; }
+    for (; seen < n; seen++) { const auto& r = g_hit->ring[seen & 31]; if (r.victim == (uint64_t)g_hit->form && !r.dropped && r.attacker) {
+        if(g_driveType==741 && r.attacker!=(uint64_t)g_hit->scout && r.attacker!=r.victim)
+            g_contactDamage.hit((DWORD)now);
+        else g_poiseT = now + 6500;
+    } }
+    if(g_driveType==741){g_hit->poise=0;return;}
     g_hit->poise = g_runOn || g_jumping || BaseOf(type) == 710 || BaseOf(type) == 700 || now - g_poiseT < 0;
 }
 static volatile LONG g_scrKey = 0;                          // script: 1.. = row of the form's move table (light / heavy / special = the first row of that kind, "ability <n>")
@@ -2660,11 +2677,13 @@ static bool BlowTakes(uint8_t* c, bool* fresh, int* n) {          // true: he ha
     if (!b) { b = &g_bh[g_bhNext++ & 63u]; b->c = c; b->blow = -1; b->n = 0; }
     *fresh = b->blow != g_blowId; if (*fresh) { b->blow = g_blowId; b->n++; } b->at = now; *n = b->n; return b->n >= g_blowsToKill;
 }
+#include "challenge.inc"
 // Strikes what a blow reaches at this moment; called on every frame of its hit window, so a Titan he runs or swings past is hit too. Returns how many went down.
 // mode 0: in front of him within reach, or touched by a hand or a foot; 1: the first Titan along the heading; 2: everything around him; 3: a hail of stones, everything in a wedge along the heading; 4: as 1, but thrown (it flies there).
 static int StrikeAround(uint8_t* me, float reach, int mode, const float* head) {
     int n = 0; const float big = FormH() / 1500.f; float bone[4][3]; int bn = 0;
     __try {
+        const bool challenge=me==g_tfEren && *(uint16_t*)(me+0x44)==741;
         const float* mp = (const float*)(me + 0x60); const float* mf = (const float*)(me + 0x70);
         float fx = mf[0], fz = mf[2]; const float fl = sqrtf(fx * fx + fz * fz); if (fl > 0.01f) { fx /= fl; fz /= fl; }
         if (mode == 1 || mode == 3 || mode == 4) { fx = head[0]; fz = head[1]; } if (mode == 0) { uint8_t* mc = *(uint8_t**)(me + 0xb00); for (int sl : { 16, 17, 26, 27 }) if (BoneAt(mc, sl, bone[bn])) bn++; }
@@ -2688,7 +2707,8 @@ static int StrikeAround(uint8_t* me, float reach, int mode, const float* head) {
                     for (int k = 0; k < bn && !hit; k++) { const float bx = bone[k][0] - tx, bz = bone[k][2] - tz, by = bone[k][1] - ty, r = 450.f * big; hit = bx * bx + bz * bz < r * r && by > -400.f && by < 1700.f; }
                 }
                 const uint32_t hp = *(uint32_t*)(c + 0xc8);
-                if (hit && mode == 3) { if (FlyAdd(c, d)) { n++; Log("attack: thrown at Titan %p (type %u) %.0f m away", c, (unsigned)*(uint16_t*)(c + 0x44), d / 100.f); } }
+                if (hit && challenge) n+=ChallengeHit(c,bn?bone:nullptr,bn,big);
+                else if (hit && mode == 3) { if (FlyAdd(c, d)) { n++; Log("attack: thrown at Titan %p (type %u) %.0f m away", c, (unsigned)*(uint16_t*)(c + 0x44), d / 100.f); } }
                 else if (hit) {
                     bool fresh = true, dead = true; int nb = 1; if (g_blowsToKill > 1) dead = BlowTakes(c, &fresh, &nb);
                     if (dead && SlayByForm(c)) { n++; HitShow(c, bn ? bone : nullptr, bn, big); Log("attack: hit - Titan %p (type %u, hp %u) %.0f m away goes down", c, (unsigned)*(uint16_t*)(c + 0x44), hp, d / 100.f); }
@@ -2696,7 +2716,8 @@ static int StrikeAround(uint8_t* me, float reach, int mode, const float* head) {
                 }
             }
         }
-        if (first && mode == 4) { if (FlyAdd(first, firstD)) { n++; Log("attack: thrown at Titan %p (type %u) %.0f m away", first, (unsigned)*(uint16_t*)(first + 0x44), firstD / 100.f); } }
+        if (first && challenge) n+=ChallengeHit(first,nullptr,0,big);
+        else if (first && mode == 4) { if (FlyAdd(first, firstD)) { n++; Log("attack: thrown at Titan %p (type %u) %.0f m away", first, (unsigned)*(uint16_t*)(first + 0x44), firstD / 100.f); } }
         else if (first) {
             bool fresh = true, dead = true; int nb = 1; if (g_blowsToKill > 1) dead = BlowTakes(first, &fresh, &nb);
             if (dead && SlayByForm(first)) { n++; HitShow(first, nullptr, 0, big); Log("attack: shot - Titan %p (type %u) %.0f m away goes down", first, (unsigned)*(uint16_t*)(first + 0x44), firstD / 100.f); }
@@ -2896,6 +2917,7 @@ static bool AttackStart(uint8_t* slot0, uint8_t* me, int kind) {                
     const uint64_t t = FindTransitionTo(slot0, id);
     if (!t) { Log("attack: no way into state %u from here", id); return false; }
     if (f && row >= 0 && row < kMoves && !strcmp(f->m[row].name, "Berserk")) BerserkStart();
+    if(type==741 && me==g_tfEren && f && row>=0 && row<kMoves && !strcmp(f->m[row].name,"Roar")) RoarEyesStart();
     float w0 = 0.45f, w1 = 0.9f; const HitInfo* hi = nullptr; __try { hi = HitOf(type, *(int*)(*(uint8_t**)(t + 0xd8) + 4), id); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     bool none = false; if (hi) { w0 = hi->w0; w1 = hi->w1; none = w0 < 0.f; } else if (!NodeWindow(*(uint8_t**)(t + 0xd8), &w0, &w1)) none = f && kind < 4; if (none) { w0 = 1.5f; w1 = 1.6f; }
     float r0 = 0.f, r1 = 0.f; const bool roar = kind == 4 && NodeRoar(*(uint8_t**)(t + 0xd8), &r0, &r1); if (roar) { w0 = r0; w1 = r1; none = false; if (type != 780 && r0 > 1.45f) g_askStart = r0 - 1.35f; }      // he breathes in for a good second, no longer (the War Hammer Titan makes her weapon first)
@@ -2906,6 +2928,7 @@ static bool AttackStart(uint8_t* slot0, uint8_t* me, int kind) {                
     }
     if (first) { BarsOn(true); g_barsOn = 1; } else if (g_barsOn) { g_barsOn = 0; BarsOn(false); }
     AskT(slot0, t);
+    ++g_moveSerial;
     g_run = { true, id, GetTickCount(), w0, w1, false, kind, 0, GetTickCount(), 0.f, -1.f, 0.f, 0.f }; g_run.none = none; g_run.open = !hi && !none && !roar && g_winOpen; g_run.roar = roar; g_runOn = 1; InterlockedIncrement(&g_blowId); g_pace = none ? 1.6f : roar && type == 780 ? 1.7f : WindPace(type, kind, w0, w1); g_moveHot = row;
     g_glide[0] = g_vel[0]; g_glide[1] = g_vel[1]; g_glideT = 0.f;
     g_atkActive = 1; g_atkSavedTeam = -1;                                              // he is the Titans' enemy all the time (DriveOn)
@@ -3693,6 +3716,7 @@ static void DriveOn(uint8_t* only = nullptr) {
 }
 
 static void DriveOff() {
+    InterlockedExchange64(&g_greenUntil,0);
     InterlockedExchange(&g_drive, 0);
     LocoRestore(); SlowGate(false); Sleep(30); ShowScout(); WakeScout();
     if (g_paceSlot) { __try { *(float*)(g_paceSlot + 0x54) = 1.f; } __except (EXCEPTION_EXECUTE_HANDLER) {} } g_paceSlot = nullptr; g_pace = 1.f; g_jmp.ph = 0; g_jumping = 0; g_camRun = 0; g_camAir = 0; g_want = 0; g_run.on = false; g_runOn = 0;
@@ -3789,7 +3813,11 @@ static volatile LONG g_thumb = 1;                           // script "thumb 0|1
 static void BiteAndWait(uint8_t* sc) {
     const bool clip = g_biteState && sc && ScoutStands(sc); if (clip) { g_scChar = sc; g_scBlend = 0.12f; g_scStart = g_biteFrom; InterlockedExchange(&g_scPlay, g_biteState); }
     const bool thumb = !clip && g_thumb && sc; if (thumb) { g_armFix = -1.f; g_armLen[2] = 6.f; ArmStart(sc, 1); }      // the hand stays at the mouth until the Titan stands there
-    if (!clip && !thumb && !g_scene) return; Sleep(clip || thumb ? (DWORD)g_biteAt : 330); StrikeHand(sc); Sleep(400);
+    if (!clip && !thumb && !g_plain) ThunderStrike();
+    if (!clip && !thumb && !g_scene) return;
+    Sleep(clip || thumb ? (DWORD)g_biteAt : 330);
+    if ((clip || thumb) && !g_plain) ThunderStrike();
+    StrikeHand(sc); Sleep(400);
     if (thumb && !g_armFrames) Log("bite: this body has another skeleton, no thumb bite");
 }
 static int CooldownLeft() { if (!g_cdUntil) return 0; const LONG d = (LONG)(g_cdUntil - GetTickCount()); return d > 0 ? (int)((d + 999) / 1000) : 0; }
@@ -3835,7 +3863,7 @@ static void TransformOn() {
             Sleep(30);
         }
         if (!ErenAlive(e)) { Log("transform: the new Eren never became active"); break; }
-        g_tfEren = e;
+        g_tfEren = e; InterlockedExchange64(&g_greenUntil,0);
         InterlockedExchange(&g_hideDepth, g_hideDefault);
         g_parkOff[0] = g_parkOff[1] = 0.f; g_trailN = g_trailHead = 0; g_trailPrevY = 1e9f;       // trail parking: no offset, the footsteps start now
         DriveOn(e); for (int i = 0; i < 20 && !g_drive && ErenAlive(e); i++) { Sleep(100); DriveOn(e); }      // the game may need a moment until it moves the new Titan itself
@@ -4062,12 +4090,13 @@ static void Card(const char* title, const char* sub, int ix, int n, DWORD ms) {
     SetEvent(g_cardEvent);
 }
 // ---- Berserk (NOTES 62): he roars, and for g_bSec seconds he is in a rage: his body steams and crackles (the game's own 3D effects, in the world), he moves and strikes 1.25 times as fast, his blows reach a quarter further
-// and he takes half the damage. The game has no model of its own for this: the "_D" models are empty death placeholders (second hash 0), so nothing is swapped.
+// and he takes half the damage. Eren uses the native material variant from Soldier's Dance.
 static void BerserkStart() { g_bUntil = (GetTickCount() + (DWORD)g_bSec * 1000u) | 1u; g_bNext = 0; Log("berserk: on for %ld s", (long)g_bSec); Card("BERSERK", "The rage takes him", 0, 0, 2200); }
 static void BerserkTick() {                                  // worker thread
     if (!g_bUntil) return; const DWORD now = GetTickCount();
     if (!g_transformed || !g_drive) { g_bUntil = 0; return; }
     if ((LONG)(now - g_bUntil) >= 0) { g_bUntil = 0; Log("berserk: over"); Card("BERSERK OVER", "The rage fades", 0, 0, 1800); return; }
+    if(g_emberOn && g_shifterType==741) return;
     if ((LONG)(now - g_bNext) < 0) return; g_bNext = now + 420;
     const float H = g_camH > 0.f ? g_camH : 2200.f; if (!StrikeAt(g_tfEren, H)) return;
     const float S = H / 2200.f, T = 0.68f * H; const int steam[3] = { 1031, 1033, 1034 }; static int k = 0; k++;
@@ -4273,7 +4302,7 @@ static void ShotFree() {
     g_sr = ShotRes();
 }
 
-static ID3D12CommandQueue* PresentQueue(IDXGISwapChain* sc);
+
 static bool ShotGrab(IDXGISwapChain* sc, const char* path) {
     bool ok = false;
     IDXGISwapChain3* sc3 = nullptr; ID3D12Resource* bb = nullptr; ID3D12CommandQueue* q = nullptr;
@@ -4357,8 +4386,8 @@ static void ScLook(IDXGISwapChain* sc) {                        // script "queue
     for (int i = 1; i < 400; i++) { void* p = nullptr; __try { p = ((void**)sc)[i]; if ((uintptr_t)p < 0x10000 || ((uintptr_t)p & 7) || (uintptr_t)p > 0x7fffffffffff) continue; void* v = *(void**)p; if (Mod(v, t, sizeof(t)) && !strstr(t, "dxgi")) Log("sclook: +%03x -> %p vtable %s", i * 8, p, t); for (int k = 0; k < 512; k++) for (int j = 0; j < g_qCount; j++) if (((void**)p)[k] == (void*)g_qs[j].q) Log("sclook: +%03x -> %p +%03x holds queue %d", i * 8, p, k * 8, j); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
 }
 #include "blackwatch.inc"
-static HRESULT STDMETHODCALLTYPE PresentHook(IDXGISwapChain* sc, UINT sync, UINT flags) { ArmAt(3); ScLook(sc); ShotMaybe(sc); BlackWatch(sc); return g_origPresent(sc, sync, flags); }
-static HRESULT STDMETHODCALLTYPE Present1Hook(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* pp) { ArmAt(3); ScLook(sc); ShotMaybe(sc); BlackWatch(sc); return g_origPresent1(sc, sync, flags, pp); }
+static HRESULT STDMETHODCALLTYPE PresentHook(IDXGISwapChain* sc, UINT sync, UINT flags) { ArmAt(3); ScLook(sc); ShotMaybe(sc); BlackWatch(sc); EmberFrame(sc,flags); return g_origPresent(sc, sync, flags); }
+static HRESULT STDMETHODCALLTYPE Present1Hook(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* pp) { ArmAt(3); ScLook(sc); ShotMaybe(sc); BlackWatch(sc); EmberFrame(sc,flags); return g_origPresent1(sc, sync, flags, pp); }
 
 static bool PatchSlot(void** slot, void* fn, void** saveOld) {
     DWORD old = 0;
@@ -4759,6 +4788,14 @@ static void SettingsLoad() {
     auto I = [&](const char* k, int d) { return (int)GetPrivateProfileIntA("TitanShift", k, d, ini); };
     auto F = [&](const char* k, float d) { char b[32] = ""; GetPrivateProfileStringA("TitanShift", k, "", b, sizeof(b), ini); return b[0] ? (float)atof(b) : d; };
     auto S = [&](const char* k, const char* d, char* o) { char b[32] = ""; GetPrivateProfileStringA("TitanShift", k, d, b, sizeof(b), ini); strcpy_s(o, 32, b); return o; };
+    g_largeHits = (std::min)(50, (std::max)(2, I("ErenLargeHits",3)));
+    g_bossHits = (std::min)(100, (std::max)(2, I("ErenBossHits",10)));
+    g_contact = (std::min)(50.f, (std::max)(0.f, F("ErenContactPercent",8.f)))*.01f;
+    g_erenRegen = (std::min)(10.f, (std::max)(0.f, F("ErenRegen",.25f)))*.01f;
+    g_cyanOn = I("BerserkEyes",1)!=0;
+    g_emberOn = I("BerserkCracks",1)!=0;
+    g_thunderOn = I("ThunderSound",1)!=0;
+    g_thunderVolume = (std::min)(100,(std::max)(0,I("ThunderVolume",18)));
     char kb[32];
     g_keyTf = KeyFromName(S("KeyTransform", "F10", kb), VK_F10, g_keyTfN); g_keyNx = KeyFromName(S("KeyNext", "F11", kb), VK_F11, g_keyNxN); if (g_keyNx == g_keyTf) { g_keyTf = VK_F10; g_keyNx = VK_F11; strcpy_s(g_keyTfN, "F10"); strcpy_s(g_keyNxN, "F11"); }
     g_hpOn = I("Health", 1) != 0; g_hpArmor = (std::min)(50.f, (std::max)(0.2f, F("Toughness", 4.f))); g_hpRegen = (std::min)(0.2f, (std::max)(0.f, F("Regen", 1.2f) / 100.f)); g_cdSec = (std::min)(120, (std::max)(0, I("Cooldown", 8))); g_bSec = (std::min)(120, (std::max)(5, I("BerserkSeconds", 25)));
@@ -4780,7 +4817,7 @@ static void SettingsLoad() {
 #include "hang.inc"
 static DWORD WINAPI Worker(LPVOID) {
     g_base = (uintptr_t)GetModuleHandleA(nullptr);
-    SettingsLoad();
+    SettingsLoad(); ThunderLoad();
     if (!ReleaseGate()) return 0;              // released file only: right game, right version, only one copy, wait until the game has started
     g_workTid = GetCurrentThreadId(); PlainCheck();
     // The fault guard goes in FIRST. A character of type 740 (group 24) in the mission hits the guarded null read every frame, so there
